@@ -1,4 +1,4 @@
-module go-delta
+module github.com/ozelsalih/deltago
 
 go 1.22
 
