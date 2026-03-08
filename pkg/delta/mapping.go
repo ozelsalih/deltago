@@ -1,0 +1,79 @@
+package delta
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// ParseDeltaAddress converts a Delta PLC address string (e.g. "D100", "X17", "M1536")
+// to a Modbus address. X and Y device indices are interpreted as octal.
+// Returns ErrInvalidAddress for invalid device letters, out-of-range indices, or malformed input.
+func ParseDeltaAddress(addr string) (uint16, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return 0, fmt.Errorf("empty address: %w", ErrInvalidAddress)
+	}
+	letter := strings.ToUpper(addr[:1])
+	numStr := addr[1:]
+	if numStr == "" {
+		return 0, fmt.Errorf("missing index in %q: %w", addr, ErrInvalidAddress)
+	}
+
+	// X and Y use octal indices (0-377 octal)
+	base := 10
+	if letter == "X" || letter == "Y" {
+		base = 8
+	}
+	index, err := strconv.ParseUint(numStr, base, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid index in %q: %w", addr, ErrInvalidAddress)
+	}
+	idx := int(index)
+
+	switch letter {
+	case "S":
+		if idx < 0 || idx > 1023 {
+			return 0, fmt.Errorf("S index out of range: %w", ErrInvalidAddress)
+		}
+		return uint16(0x0000 + idx), nil
+	case "X":
+		if idx < 0 || idx > 0o377 {
+			return 0, fmt.Errorf("X index out of range (0-377 octal): %w", ErrInvalidAddress)
+		}
+		return uint16(0x0400 + idx), nil
+	case "Y":
+		if idx < 0 || idx > 0o377 {
+			return 0, fmt.Errorf("Y index out of range (0-377 octal): %w", ErrInvalidAddress)
+		}
+		return uint16(0x0500 + idx), nil
+	case "T":
+		if idx < 0 || idx > 255 {
+			return 0, fmt.Errorf("T index out of range: %w", ErrInvalidAddress)
+		}
+		return uint16(0x0600 + idx), nil
+	case "M":
+		if idx < 0 || idx > 4095 {
+			return 0, fmt.Errorf("M index out of range: %w", ErrInvalidAddress)
+		}
+		if idx < 1536 {
+			return uint16(0x0800 + idx), nil
+		}
+		return uint16(0xB000 + (idx - 1536)), nil
+	case "C":
+		if idx < 0 || idx > 255 {
+			return 0, fmt.Errorf("C index out of range: %w", ErrInvalidAddress)
+		}
+		return uint16(0x0E00 + idx), nil
+	case "D":
+		if idx < 0 || idx > 9999 {
+			return 0, fmt.Errorf("D index out of range: %w", ErrInvalidAddress)
+		}
+		if idx < 4096 {
+			return uint16(0x1000 + idx), nil
+		}
+		return uint16(0x9000 + (idx - 4096)), nil
+	default:
+		return 0, fmt.Errorf("unknown device %q: %w", letter, ErrInvalidAddress)
+	}
+}
