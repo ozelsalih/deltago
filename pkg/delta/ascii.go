@@ -100,11 +100,13 @@ func parseASCIIFrame(frame []byte) ([]byte, error) {
 }
 
 func (p *ASCIIProtocol) requestResponse(payload []byte) ([]byte, error) {
-	frame := buildASCIIFrame(payload)
-	if err := p.transport.Write(frame); err != nil {
+	// Clear stale/echo data before sending; do not clear after Write so we don't
+	// wipe the PLC response at high baud (e.g. 921600) where it can arrive before we'd clear.
+	if err := p.transport.ResetInputBuffer(); err != nil {
 		return nil, err
 	}
-	if err := p.transport.ResetInputBuffer(); err != nil {
+	frame := buildASCIIFrame(payload)
+	if err := p.transport.Write(frame); err != nil {
 		return nil, err
 	}
 	buf := make([]byte, 512)

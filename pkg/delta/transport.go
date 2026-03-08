@@ -135,7 +135,11 @@ func (t *SerialTransport) readResponseASCII(buf []byte) (int, error) {
 	_ = t.port.SetReadTimeout(timeout)
 	n := 0
 	for n < len(buf) {
-		got, err := t.port.Read(buf[n : n+1])
+		chunk := buf[n:]
+		if len(chunk) > 64 {
+			chunk = chunk[:64]
+		}
+		got, err := t.port.Read(chunk)
 		if err != nil {
 			return n, fmt.Errorf("serial read: %w", err)
 		}
@@ -145,9 +149,15 @@ func (t *SerialTransport) readResponseASCII(buf []byte) (int, error) {
 			}
 			break
 		}
-		n++
+		n += got
+		// Look for \r\n (frame end); return only up to and including \r\n
+		for i := 1; i < n; i++ {
+			if buf[i-1] == '\r' && buf[i] == '\n' {
+				return i + 1, nil
+			}
+		}
 		if n >= 2 && buf[n-2] == '\r' && buf[n-1] == '\n' {
-			break
+			return n, nil
 		}
 	}
 	return n, nil

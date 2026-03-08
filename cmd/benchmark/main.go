@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"go-delta/pkg/delta"
+	"github.com/ozelsalih/deltago/pkg/delta"
 )
 
 // reorderArgsForFlags moves leading positional args (address, count) to the end of
