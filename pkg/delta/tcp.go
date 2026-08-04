@@ -138,7 +138,8 @@ func (p *TCPProtocol) ReadHoldingRegisters(address, quantity uint16) ([]uint16, 
 	if quantity == 0 || quantity > 125 {
 		return nil, fmt.Errorf("quantity out of range: %w", ErrProtocol)
 	}
-	pdu := make([]byte, 6)
+	// PDU carries no unit ID (it lives in the MBAP header): fc + address + quantity.
+	pdu := make([]byte, 5)
 	pdu[0] = 0x03
 	pdu[1] = byte(address >> 8)
 	pdu[2] = byte(address)
@@ -194,7 +195,7 @@ func (p *TCPProtocol) WriteMultipleCoils(address uint16, values []bool) error {
 		return fmt.Errorf("coil count out of range: %w", ErrProtocol)
 	}
 	byteCount := (len(values) + 7) / 8
-	pdu := make([]byte, 6+1+byteCount)
+	pdu := make([]byte, 6+byteCount)
 	pdu[0] = 0x0F
 	pdu[1] = byte(address >> 8)
 	pdu[2] = byte(address)
@@ -215,7 +216,7 @@ func (p *TCPProtocol) WriteMultipleRegisters(address uint16, values []uint16) er
 	if len(values) == 0 || len(values) > 123 {
 		return fmt.Errorf("register count out of range: %w", ErrProtocol)
 	}
-	pdu := make([]byte, 6+1+len(values)*2)
+	pdu := make([]byte, 6+len(values)*2)
 	pdu[0] = 0x10
 	pdu[1] = byte(address >> 8)
 	pdu[2] = byte(address)
