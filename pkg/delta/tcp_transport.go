@@ -1,6 +1,7 @@
 package delta
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -39,7 +40,7 @@ func (t *TCPTransport) Open() error {
 	addr := net.JoinHostPort(t.host, fmt.Sprintf("%d", t.port))
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
-		return fmt.Errorf("tcp dial %s: %w", addr, err)
+		return fmt.Errorf("tcp dial %s: %w", addr, wrapTimeout(err))
 	}
 	t.conn = conn
 	return nil
@@ -70,7 +71,7 @@ func (t *TCPTransport) Write(data []byte) error {
 	t.setDeadline()
 	_, err := t.conn.Write(data)
 	if err != nil {
-		return fmt.Errorf("tcp write: %w", err)
+		return fmt.Errorf("tcp write: %w", wrapTimeout(err))
 	}
 	return nil
 }
@@ -83,36 +84,74 @@ func (t *TCPTransport) ResetInputBuffer() error {
 // ReadResponse reads the MBAP header (7 bytes), then reads exactly the PDU length given in the header.
 // It writes the PDU bytes into buf and returns the number of PDU bytes read.
 func (t *TCPTransport) ReadResponse(buf []byte) (int, error) {
+	_, _, n, err := t.readPDU(buf)
+	return n, err
+}
+
+// readPDU reads one MBAP response. A timeout before any byte leaves the socket open.
+// A short read after the header has started, or a PDU that does not fit in buf, closes it.
+// The caller must not hold t.mu.
+func (t *TCPTransport) readPDU(buf []byte) (transID uint16, unitID byte, n int, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.conn == nil {
-		return 0, fmt.Errorf("read: %w", ErrPortClosed)
+		return 0, 0, 0, fmt.Errorf("read: %w", ErrPortClosed)
 	}
 	t.setDeadline()
 	header := make([]byte, 7)
-	if _, err := io.ReadFull(t.conn, header); err != nil {
-		if err == io.EOF {
-			return 0, fmt.Errorf("connection closed: %w", ErrTimeout)
+	hn, err := io.ReadFull(t.conn, header)
+	if err != nil {
+		if hn > 0 {
+			t.closeLocked()
 		}
-		return 0, fmt.Errorf("read MBAP header: %w", err)
+		return 0, 0, 0, fmt.Errorf("read MBAP header: %w", wrapIOErr(err))
 	}
-	// Length is big-endian bytes 4-5: unit ID + PDU
-	pduLen := int(header[4])<<8 | int(header[5])
-	if pduLen < 1 {
-		return 0, fmt.Errorf("invalid MBAP length: %w", ErrProtocol)
+	var length int
+	transID, length, unitID = parseMBAPHeader(header)
+	if header[2] != 0 || header[3] != 0 || length < 1 {
+		t.closeLocked()
+		return 0, 0, 0, fmt.Errorf("invalid MBAP length: %w", ErrProtocol)
 	}
-	pduLen-- // subtract unit ID (already in header)
+	pduLen := length - 1
 	if pduLen > len(buf) {
-		return 0, fmt.Errorf("response too large: %w", ErrProtocol)
+		t.closeLocked()
+		return 0, 0, 0, fmt.Errorf("response too large: %w", ErrProtocol)
 	}
 	t.setDeadline()
-	if _, err := io.ReadFull(t.conn, buf[:pduLen]); err != nil {
-		if err == io.EOF {
-			return 0, fmt.Errorf("connection closed: %w", ErrTimeout)
-		}
-		return 0, fmt.Errorf("read PDU: %w", err)
+	pn, err := io.ReadFull(t.conn, buf[:pduLen])
+	if err != nil {
+		t.closeLocked()
+		return 0, 0, pn, fmt.Errorf("read PDU: %w", wrapIOErr(err))
 	}
-	return pduLen, nil
+	return transID, unitID, pduLen, nil
+}
+
+func (t *TCPTransport) closeLocked() {
+	if t.conn == nil {
+		return
+	}
+	_ = t.conn.Close()
+	t.conn = nil
+}
+
+// wrapIOErr maps a dropped connection to ErrTimeout, as before, and a deadline to ErrTimeout.
+func wrapIOErr(err error) error {
+	if err == io.EOF || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("connection closed: %w", ErrTimeout)
+	}
+	return wrapTimeout(err)
+}
+
+// wrapTimeout attaches ErrTimeout when err is a network deadline. Other errors pass through.
+func wrapTimeout(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errors.Join(ErrTimeout, err)
+	}
+	return err
 }
 
 func (t *TCPTransport) setDeadline() {

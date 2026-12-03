@@ -110,6 +110,57 @@ func (t *SerialTransport) ResetInputBuffer() error {
 	return t.port.ResetInputBuffer()
 }
 
+func (t *SerialTransport) responseTimeout() time.Duration {
+	if t.config.Timeout > 0 {
+		return t.config.Timeout
+	}
+	return time.Second
+}
+
+// readBurst reads until inter-character silence. firstTimeout applies only to the
+// first byte. Zero bytes and no error means the wait expired with an empty buffer.
+// The caller must not hold t.mu.
+func (t *SerialTransport) readBurst(buf []byte, firstTimeout time.Duration) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.readBurstLocked(buf, firstTimeout)
+}
+
+func (t *SerialTransport) readBurstLocked(buf []byte, firstTimeout time.Duration) (int, error) {
+	if t.port == nil {
+		return 0, fmt.Errorf("read: %w", ErrPortClosed)
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	if firstTimeout <= 0 {
+		firstTimeout = time.Millisecond
+	}
+	saved := t.responseTimeout()
+	_ = t.port.SetReadTimeout(firstTimeout)
+	defer func() { _ = t.port.SetReadTimeout(saved) }()
+	got, err := t.port.Read(buf[:1])
+	if err != nil {
+		return 0, fmt.Errorf("serial read: %w", err)
+	}
+	if got == 0 {
+		return 0, nil
+	}
+	n := 1
+	_ = t.port.SetReadTimeout(t.interCharTimeout())
+	for n < len(buf) {
+		got, err = t.port.Read(buf[n : n+1])
+		if err != nil {
+			return n, fmt.Errorf("serial read: %w", err)
+		}
+		if got == 0 {
+			break
+		}
+		n++
+	}
+	return n, nil
+}
+
 // ReadResponse reads a complete Modbus response. For ASCII, reads until \r\n.
 // For RTU, uses inter-character timeout to detect frame end.
 func (t *SerialTransport) ReadResponse(buf []byte) (int, error) {
@@ -164,33 +215,12 @@ func (t *SerialTransport) readResponseASCII(buf []byte) (int, error) {
 }
 
 func (t *SerialTransport) readResponseRTU(buf []byte) (int, error) {
-	timeout := t.config.Timeout
-	if timeout <= 0 {
-		timeout = time.Second
-	}
-	interChar := t.interCharTimeout()
-	// First byte: full timeout
-	_ = t.port.SetReadTimeout(timeout)
-	got, err := t.port.Read(buf[0:1])
+	n, err := t.readBurstLocked(buf, t.responseTimeout())
 	if err != nil {
-		return 0, fmt.Errorf("serial read: %w", err)
+		return n, err
 	}
-	if got == 0 {
+	if n == 0 {
 		return 0, fmt.Errorf("no response: %w", ErrTimeout)
-	}
-	n := 1
-	// Subsequent bytes: inter-character timeout
-	_ = t.port.SetReadTimeout(interChar)
-	defer func() { _ = t.port.SetReadTimeout(timeout) }()
-	for n < len(buf) {
-		got, err = t.port.Read(buf[n : n+1])
-		if err != nil {
-			return n, fmt.Errorf("serial read: %w", err)
-		}
-		if got == 0 {
-			break
-		}
-		n++
 	}
 	return n, nil
 }
@@ -224,8 +254,9 @@ func (t *SerialTransport) interCharTimeout() time.Duration {
 	return inter
 }
 
-// InterFrameDelay returns the delay to use after Write for RTU before calling ResetInputBuffer and ReadResponse.
-// Clamped to 5–50 ms.
+// InterFrameDelay returns a turnaround delay for a frame of frameLen bytes.
+// Clamped to 5–50 ms. The RTU client does not sleep this long before reading;
+// it only drops bytes that are already buffered and match the request.
 func (t *SerialTransport) InterFrameDelay(frameLen int) time.Duration {
 	baud := t.config.BaudRate
 	if baud <= 0 {
@@ -277,7 +308,7 @@ func serialConfigToMode(c SerialConfig) *serial.Mode {
 	return &serial.Mode{
 		BaudRate: baud,
 		DataBits: dataBits,
-		Parity:  parity,
+		Parity:   parity,
 		StopBits: stopBits,
 	}
 }

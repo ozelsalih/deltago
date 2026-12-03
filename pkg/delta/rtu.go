@@ -1,7 +1,9 @@
 package delta
 
 import (
+	"bytes"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -53,10 +55,15 @@ func parseRTUFrame(frame []byte) ([]byte, error) {
 	return payload, nil
 }
 
+// echoImmediate is how fast a read must return to count as a buffered RS-485 echo.
+// A PLC response takes longer than this after the request has drained.
+const echoImmediate = 2 * time.Millisecond
+
 // RTUProtocol implements Protocol for Modbus RTU over a Transport.
 type RTUProtocol struct {
+	mu        sync.Mutex
 	transport *SerialTransport
-	unitID   byte
+	unitID    byte
 }
 
 // NewRTUProtocol returns an RTU protocol using the given serial transport and unit ID (0-31).
@@ -65,20 +72,17 @@ func NewRTUProtocol(transport *SerialTransport, unitID byte) *RTUProtocol {
 }
 
 func (p *RTUProtocol) requestResponse(payload []byte) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	frame := buildRTUFrame(payload)
 	if err := p.transport.Write(frame); err != nil {
 		return nil, err
 	}
-	time.Sleep(p.transport.InterFrameDelay(len(frame)))
-	if err := p.transport.ResetInputBuffer(); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, 256)
-	n, err := p.transport.ReadResponse(buf)
+	raw, err := p.readRTUBody(frame)
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := parseRTUFrame(buf[:n])
+	decoded, err := parseRTUFrame(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -93,21 +97,73 @@ func (p *RTUProtocol) requestResponse(payload []byte) ([]byte, error) {
 		if len(decoded) < 3 {
 			return nil, fmt.Errorf("exception response: %w", ErrProtocol)
 		}
-		code := decoded[2]
-		switch code {
-		case 0x01:
-			return nil, fmt.Errorf("exception 0x01: %w", ErrIllegalCommand)
-		case 0x02:
-			return nil, fmt.Errorf("exception 0x02: %w", ErrIllegalAddress)
-		case 0x03:
-			return nil, fmt.Errorf("exception 0x03: %w", ErrIllegalValue)
-		case 0x07:
-			return nil, fmt.Errorf("exception 0x07: %w", ErrDeltaChecksum)
-		default:
-			return nil, fmt.Errorf("exception 0x%02X: %w", code, ErrProtocol)
-		}
+		return nil, exceptionError(decoded[2])
 	}
 	return decoded[2:], nil
+}
+
+// readRTUBody returns the on-wire response, dropping a buffered TX echo.
+// Bytes that arrive immediately and match the request are the echo. Anything
+// else, including a fast PLC reply, is kept.
+func (p *RTUProtocol) readRTUBody(frame []byte) ([]byte, error) {
+	buf := make([]byte, 512)
+	start := time.Now()
+	n, err := p.transport.readBurst(buf, p.transport.interCharTimeout())
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return p.readFullRTU()
+	}
+	got := append([]byte(nil), buf[:n]...)
+	if time.Since(start) >= echoImmediate {
+		return got, nil
+	}
+	for bytes.HasPrefix(frame, got) && len(got) < len(frame) {
+		m, err := p.transport.readBurst(buf, p.transport.interCharTimeout())
+		if err != nil {
+			return nil, err
+		}
+		if m == 0 {
+			break
+		}
+		got = append(got, buf[:m]...)
+	}
+	resp := stripEchoPrefix(frame, got)
+	if len(resp) > 0 {
+		return resp, nil
+	}
+	return p.readFullRTU()
+}
+
+func (p *RTUProtocol) readFullRTU() ([]byte, error) {
+	buf := make([]byte, 512)
+	n, err := p.transport.readBurst(buf, p.transport.responseTimeout())
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("no response: %w", ErrTimeout)
+	}
+	return append([]byte(nil), buf[:n]...), nil
+}
+
+// stripEchoPrefix removes a transmitted frame from the front of got.
+// A matching prefix is echo: the leftover is the start of the PLC response.
+// got that does not start with sent is the response itself.
+// An empty result means got was only echo (or empty).
+func stripEchoPrefix(sent, got []byte) []byte {
+	if len(got) == 0 || bytes.HasPrefix(sent, got) {
+		return nil
+	}
+	if bytes.HasPrefix(got, sent) {
+		out := make([]byte, len(got)-len(sent))
+		copy(out, got[len(sent):])
+		return out
+	}
+	out := make([]byte, len(got))
+	copy(out, got)
+	return out
 }
 
 // ReadCoils implements Protocol.
@@ -125,24 +181,7 @@ func (p *RTUProtocol) ReadCoils(address, quantity uint16) ([]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read coils response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount {
-		return nil, fmt.Errorf("read coils length: %w", ErrProtocol)
-	}
-	bits := data[1 : 1+byteCount]
-	out := make([]bool, 0, quantity)
-	for _, b := range bits {
-		for bit := 0; bit < 8 && len(out) < int(quantity); bit++ {
-			out = append(out, (b>>uint(bit))&1 == 1)
-		}
-		if len(out) >= int(quantity) {
-			break
-		}
-	}
-	return out[:quantity], nil
+	return coilsFromBytes(data, int(quantity))
 }
 
 // ReadDiscreteInputs implements Protocol.
@@ -160,24 +199,7 @@ func (p *RTUProtocol) ReadDiscreteInputs(address, quantity uint16) ([]bool, erro
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read inputs response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount {
-		return nil, fmt.Errorf("read inputs length: %w", ErrProtocol)
-	}
-	bits := data[1 : 1+byteCount]
-	out := make([]bool, 0, quantity)
-	for _, b := range bits {
-		for bit := 0; bit < 8 && len(out) < int(quantity); bit++ {
-			out = append(out, (b>>uint(bit))&1 == 1)
-		}
-		if len(out) >= int(quantity) {
-			break
-		}
-	}
-	return out[:quantity], nil
+	return coilsFromBytes(data, int(quantity))
 }
 
 // ReadHoldingRegisters implements Protocol.
@@ -195,18 +217,7 @@ func (p *RTUProtocol) ReadHoldingRegisters(address, quantity uint16) ([]uint16, 
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read registers response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount || byteCount%2 != 0 {
-		return nil, fmt.Errorf("read registers length: %w", ErrProtocol)
-	}
-	regs := make([]uint16, byteCount/2)
-	for i := range regs {
-		regs[i] = uint16(data[1+i*2])<<8 | uint16(data[1+i*2+1])
-	}
-	return regs, nil
+	return registersFromBytes(data, int(quantity))
 }
 
 // WriteSingleCoil implements Protocol.

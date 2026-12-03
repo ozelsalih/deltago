@@ -18,16 +18,16 @@ const (
 type DeltaPLC struct {
 	protocol Protocol
 	config   DeltaPLCConfig
-	open    func() error
-	close   func() error
-	isOpen  func() bool
+	open     func() error
+	close    func() error
+	isOpen   func() bool
 }
 
 // SlaveIDResponse holds the result of Report Slave ID (function 0x11).
 type SlaveIDResponse struct {
-	SlaveID    byte
-	RunStatus  byte
-	Data       []byte
+	SlaveID   byte
+	RunStatus byte
+	Data      []byte
 }
 
 // NewDeltaPLCASCII returns a DeltaPLC using Modbus ASCII over the given serial config.
@@ -51,10 +51,10 @@ func NewDeltaPLCASCII(cfg SerialConfig, unitID byte) (*DeltaPLC, error) {
 	proto := NewASCIIProtocol(trans, unitID)
 	plc := &DeltaPLC{
 		protocol: proto,
-		config:  DeltaPLCConfig{UnitID: unitID},
-		open:    trans.Open,
-		close:   trans.Close,
-		isOpen:  func() bool { return trans.port != nil },
+		config:   DeltaPLCConfig{UnitID: unitID},
+		open:     trans.Open,
+		close:    trans.Close,
+		isOpen:   func() bool { return trans.port != nil },
 	}
 	return plc, nil
 }
@@ -80,10 +80,10 @@ func NewDeltaPLCRTU(cfg SerialConfig, unitID byte) (*DeltaPLC, error) {
 	proto := NewRTUProtocol(trans, unitID)
 	plc := &DeltaPLC{
 		protocol: proto,
-		config:  DeltaPLCConfig{UnitID: unitID},
-		open:    trans.Open,
-		close:   trans.Close,
-		isOpen:  func() bool { return trans.port != nil },
+		config:   DeltaPLCConfig{UnitID: unitID},
+		open:     trans.Open,
+		close:    trans.Close,
+		isOpen:   func() bool { return trans.port != nil },
 	}
 	return plc, nil
 }
@@ -100,10 +100,14 @@ func NewDeltaPLCTCP(host string, port int, unitID byte, timeout time.Duration) (
 	proto := NewTCPProtocol(trans, unitID)
 	plc := &DeltaPLC{
 		protocol: proto,
-		config:  DeltaPLCConfig{UnitID: unitID},
-		open:    trans.Open,
-		close:   trans.Close,
-		isOpen:  func() bool { return trans.conn != nil },
+		config:   DeltaPLCConfig{UnitID: unitID},
+		open:     trans.Open,
+		close:    trans.Close,
+		isOpen: func() bool {
+			trans.mu.Lock()
+			defer trans.mu.Unlock()
+			return trans.conn != nil
+		},
 	}
 	return plc, nil
 }
@@ -124,174 +128,155 @@ func (p *DeltaPLC) IsOpen() bool {
 }
 
 // WordRead reads 16-bit registers starting at the given Delta address (e.g. "D100").
-// Count is the number of words. Automatically splits into chunks of MaxReadRegisters (18).
+// Count is the number of words. Requests are split at MaxReadRegisters (18) and at
+// the D4095/D4096 and M1535/M1536 Modbus gaps.
 func (p *DeltaPLC) WordRead(address string, count int) ([]uint16, error) {
 	if count <= 0 {
 		return nil, fmt.Errorf("count must be positive: %w", ErrProtocol)
 	}
-	addr, err := ParseDeltaAddress(address)
+	dev, err := parseDevice(address)
 	if err != nil {
 		return nil, err
 	}
 	var out []uint16
 	for count > 0 {
-		chunk := count
-		if chunk > MaxReadRegisters {
-			chunk = MaxReadRegisters
-		}
-		regs, err := p.protocol.ReadHoldingRegisters(addr, uint16(chunk))
+		n, addr, err := nextSpan(&dev, count, MaxReadRegisters)
 		if err != nil {
 			return nil, err
 		}
+		regs, err := p.protocol.ReadHoldingRegisters(addr, uint16(n))
+		if err != nil {
+			return nil, err
+		}
+		if len(regs) != n {
+			return nil, fmt.Errorf("register count: %w", ErrProtocol)
+		}
 		out = append(out, regs...)
-		addr += uint16(chunk)
-		count -= chunk
+		dev.index += n
+		count -= n
 	}
 	return out, nil
 }
 
 // WordWrite writes 16-bit registers starting at the given Delta address.
-// Automatically splits into chunks of MaxWriteRegisters (16).
+// Requests are split at MaxWriteRegisters (16) and at the Modbus address gaps.
+// A one-register chunk uses function 0x06.
 func (p *DeltaPLC) WordWrite(address string, values []uint16) error {
 	if len(values) == 0 {
 		return nil
 	}
-	addr, err := ParseDeltaAddress(address)
+	dev, err := parseDevice(address)
 	if err != nil {
 		return err
 	}
 	for len(values) > 0 {
-		chunk := len(values)
-		if chunk > MaxWriteRegisters {
-			chunk = MaxWriteRegisters
+		n, addr, err := nextSpan(&dev, len(values), MaxWriteRegisters)
+		if err != nil {
+			return err
 		}
-		if chunk == 1 {
+		if n == 1 {
 			if err := p.protocol.WriteSingleRegister(addr, values[0]); err != nil {
 				return err
 			}
-		} else {
-			if err := p.protocol.WriteMultipleRegisters(addr, values[:chunk]); err != nil {
-				return err
-			}
+		} else if err := p.protocol.WriteMultipleRegisters(addr, values[:n]); err != nil {
+			return err
 		}
-		addr += uint16(chunk)
-		values = values[chunk:]
+		dev.index += n
+		values = values[n:]
 	}
 	return nil
 }
 
 // DwordRead reads 32-bit values (two consecutive registers each, little-endian: low word first).
-// Automatically splits into chunks of MaxReadDwords (9).
+// A value that straddles D4095/D4096 is read as two word requests.
 func (p *DeltaPLC) DwordRead(address string, count int) ([]uint32, error) {
 	if count <= 0 {
 		return nil, fmt.Errorf("count must be positive: %w", ErrProtocol)
 	}
-	addr, err := ParseDeltaAddress(address)
+	regs, err := p.WordRead(address, count*2)
 	if err != nil {
 		return nil, err
 	}
-	var out []uint32
-	for count > 0 {
-		chunk := count
-		if chunk > MaxReadDwords {
-			chunk = MaxReadDwords
-		}
-		regCount := chunk * 2
-		regs, err := p.protocol.ReadHoldingRegisters(addr, uint16(regCount))
-		if err != nil {
-			return nil, err
-		}
-		for i := 0; i < chunk; i++ {
-			low := regs[i*2]
-			high := regs[i*2+1]
-			out = append(out, uint32(high)<<16|uint32(low))
-		}
-		addr += uint16(regCount)
-		count -= chunk
+	if len(regs) != count*2 {
+		return nil, fmt.Errorf("register count: %w", ErrProtocol)
+	}
+	out := make([]uint32, count)
+	for i := 0; i < count; i++ {
+		low := regs[i*2]
+		high := regs[i*2+1]
+		out[i] = uint32(high)<<16 | uint32(low)
 	}
 	return out, nil
 }
 
 // DwordWrite writes 32-bit values (little-endian: low word at lower address).
-// Automatically splits into chunks of MaxWriteDwords (8).
+// A value that straddles D4095/D4096 is written as two word requests.
 func (p *DeltaPLC) DwordWrite(address string, values []uint32) error {
 	if len(values) == 0 {
 		return nil
 	}
-	addr, err := ParseDeltaAddress(address)
-	if err != nil {
-		return err
+	regs := make([]uint16, len(values)*2)
+	for i, v := range values {
+		regs[i*2] = uint16(v)
+		regs[i*2+1] = uint16(v >> 16)
 	}
-	for len(values) > 0 {
-		chunk := len(values)
-		if chunk > MaxWriteDwords {
-			chunk = MaxWriteDwords
-		}
-		regs := make([]uint16, chunk*2)
-		for i := 0; i < chunk; i++ {
-			regs[i*2] = uint16(values[i])
-			regs[i*2+1] = uint16(values[i] >> 16)
-		}
-		if err := p.protocol.WriteMultipleRegisters(addr, regs); err != nil {
-			return err
-		}
-		addr += uint16(chunk * 2)
-		values = values[chunk:]
-	}
-	return nil
+	return p.WordWrite(address, regs)
 }
 
 // ReadCoils reads coils (bit devices: S, Y, M, T, C) at the given address.
-// Automatically splits into chunks of MaxCoilsPerReq (255).
+// Requests are split at MaxCoilsPerReq (255) and at the M1535/M1536 gap.
 func (p *DeltaPLC) ReadCoils(address string, count int) ([]bool, error) {
-	if count <= 0 {
-		return nil, fmt.Errorf("count must be positive: %w", ErrProtocol)
-	}
-	addr, err := ParseDeltaAddress(address)
-	if err != nil {
-		return nil, err
-	}
-	var out []bool
-	for count > 0 {
-		chunk := count
-		if chunk > MaxCoilsPerReq {
-			chunk = MaxCoilsPerReq
-		}
-		bits, err := p.protocol.ReadCoils(addr, uint16(chunk))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, bits...)
-		addr += uint16(chunk)
-		count -= chunk
-	}
-	return out, nil
+	return p.readBits(address, count, p.protocol.ReadCoils)
 }
 
 // ReadInputs reads discrete inputs (e.g. X) at the given address.
 func (p *DeltaPLC) ReadInputs(address string, count int) ([]bool, error) {
+	return p.readBits(address, count, p.protocol.ReadDiscreteInputs)
+}
+
+func (p *DeltaPLC) readBits(address string, count int, read func(address, quantity uint16) ([]bool, error)) ([]bool, error) {
 	if count <= 0 {
 		return nil, fmt.Errorf("count must be positive: %w", ErrProtocol)
 	}
-	addr, err := ParseDeltaAddress(address)
+	dev, err := parseDevice(address)
 	if err != nil {
 		return nil, err
 	}
 	var out []bool
 	for count > 0 {
-		chunk := count
-		if chunk > MaxCoilsPerReq {
-			chunk = MaxCoilsPerReq
-		}
-		bits, err := p.protocol.ReadDiscreteInputs(addr, uint16(chunk))
+		n, addr, err := nextSpan(&dev, count, MaxCoilsPerReq)
 		if err != nil {
 			return nil, err
 		}
+		bits, err := read(addr, uint16(n))
+		if err != nil {
+			return nil, err
+		}
+		if len(bits) != n {
+			return nil, fmt.Errorf("coil count: %w", ErrProtocol)
+		}
 		out = append(out, bits...)
-		addr += uint16(chunk)
-		count -= chunk
+		dev.index += n
+		count -= n
 	}
 	return out, nil
+}
+
+// nextSpan limits n by the per-request cap and by the contiguous Modbus run
+// that starts at dev.
+func nextSpan(dev *deviceRef, want, limit int) (int, uint16, error) {
+	n := dev.linearRun(want)
+	if n <= 0 {
+		return 0, 0, fmt.Errorf("address out of range: %w", ErrInvalidAddress)
+	}
+	if n > limit {
+		n = limit
+	}
+	addr, err := dev.modbus()
+	if err != nil {
+		return 0, 0, err
+	}
+	return n, addr, nil
 }
 
 // WriteCoil writes a single coil.
@@ -303,27 +288,26 @@ func (p *DeltaPLC) WriteCoil(address string, value bool) error {
 	return p.protocol.WriteSingleCoil(addr, value)
 }
 
-// WriteCoils writes multiple coils. Splits into chunks of MaxCoilsPerReq (255).
+// WriteCoils writes multiple coils. Splits into chunks of MaxCoilsPerReq (255)
+// and at the M1535/M1536 gap.
 func (p *DeltaPLC) WriteCoils(address string, values []bool) error {
 	if len(values) == 0 {
 		return nil
 	}
-	addr, err := ParseDeltaAddress(address)
+	dev, err := parseDevice(address)
 	if err != nil {
 		return err
 	}
 	for len(values) > 0 {
-		chunk := values
-		if len(chunk) > MaxCoilsPerReq {
-			chunk = values[:MaxCoilsPerReq]
-			values = values[MaxCoilsPerReq:]
-		} else {
-			values = nil
-		}
-		if err := p.protocol.WriteMultipleCoils(addr, chunk); err != nil {
+		n, addr, err := nextSpan(&dev, len(values), MaxCoilsPerReq)
+		if err != nil {
 			return err
 		}
-		addr += uint16(len(chunk))
+		if err := p.protocol.WriteMultipleCoils(addr, values[:n]); err != nil {
+			return err
+		}
+		dev.index += n
+		values = values[n:]
 	}
 	return nil
 }

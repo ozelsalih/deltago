@@ -3,6 +3,7 @@ package delta
 import (
 	"encoding/hex"
 	"fmt"
+	"sync"
 )
 
 // ASCII protocol constants.
@@ -41,8 +42,9 @@ func computeLRC(payload []byte) byte {
 
 // ASCIIProtocol implements Protocol for Modbus ASCII over a Transport.
 type ASCIIProtocol struct {
+	mu        sync.Mutex
 	transport Transport
-	unitID   byte
+	unitID    byte
 }
 
 // NewASCIIProtocol returns an ASCII protocol using the given transport and unit ID (0-31).
@@ -100,6 +102,8 @@ func parseASCIIFrame(frame []byte) ([]byte, error) {
 }
 
 func (p *ASCIIProtocol) requestResponse(payload []byte) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	// Clear stale/echo data before sending; do not clear after Write so we don't
 	// wipe the PLC response at high baud (e.g. 921600) where it can arrive before we'd clear.
 	if err := p.transport.ResetInputBuffer(); err != nil {
@@ -131,19 +135,7 @@ func (p *ASCIIProtocol) requestResponse(payload []byte) ([]byte, error) {
 		if len(decoded) < 3 {
 			return nil, fmt.Errorf("exception response: %w", ErrProtocol)
 		}
-		code := decoded[2]
-		switch code {
-		case 0x01:
-			return nil, fmt.Errorf("exception 0x01: %w", ErrIllegalCommand)
-		case 0x02:
-			return nil, fmt.Errorf("exception 0x02: %w", ErrIllegalAddress)
-		case 0x03:
-			return nil, fmt.Errorf("exception 0x03: %w", ErrIllegalValue)
-		case 0x07:
-			return nil, fmt.Errorf("exception 0x07: %w", ErrDeltaChecksum)
-		default:
-			return nil, fmt.Errorf("exception 0x%02X: %w", code, ErrProtocol)
-		}
+		return nil, exceptionError(decoded[2])
 	}
 	return decoded[2:], nil
 }
@@ -163,24 +155,7 @@ func (p *ASCIIProtocol) ReadCoils(address, quantity uint16) ([]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read coils response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount {
-		return nil, fmt.Errorf("read coils length: %w", ErrProtocol)
-	}
-	bits := data[1 : 1+byteCount]
-	out := make([]bool, 0, quantity)
-	for _, b := range bits {
-		for bit := 0; bit < 8 && len(out) < int(quantity); bit++ {
-			out = append(out, (b>>uint(bit))&1 == 1)
-		}
-		if len(out) >= int(quantity) {
-			break
-		}
-	}
-	return out[:quantity], nil
+	return coilsFromBytes(data, int(quantity))
 }
 
 // ReadDiscreteInputs implements Protocol.
@@ -198,24 +173,7 @@ func (p *ASCIIProtocol) ReadDiscreteInputs(address, quantity uint16) ([]bool, er
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read inputs response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount {
-		return nil, fmt.Errorf("read inputs length: %w", ErrProtocol)
-	}
-	bits := data[1 : 1+byteCount]
-	out := make([]bool, 0, quantity)
-	for _, b := range bits {
-		for bit := 0; bit < 8 && len(out) < int(quantity); bit++ {
-			out = append(out, (b>>uint(bit))&1 == 1)
-		}
-		if len(out) >= int(quantity) {
-			break
-		}
-	}
-	return out[:quantity], nil
+	return coilsFromBytes(data, int(quantity))
 }
 
 // ReadHoldingRegisters implements Protocol.
@@ -233,18 +191,7 @@ func (p *ASCIIProtocol) ReadHoldingRegisters(address, quantity uint16) ([]uint16
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read registers response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount || byteCount%2 != 0 {
-		return nil, fmt.Errorf("read registers length: %w", ErrProtocol)
-	}
-	regs := make([]uint16, byteCount/2)
-	for i := range regs {
-		regs[i] = uint16(data[1+i*2])<<8 | uint16(data[1+i*2+1])
-	}
-	return regs, nil
+	return registersFromBytes(data, int(quantity))
 }
 
 // WriteSingleCoil implements Protocol.

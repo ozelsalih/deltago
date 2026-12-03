@@ -32,9 +32,9 @@ func parseMBAPHeader(header []byte) (transID uint16, length int, unitID byte) {
 // TCPProtocol implements Protocol for Modbus TCP.
 type TCPProtocol struct {
 	transport *TCPTransport
-	unitID   byte
-	transID  uint16
-	mu       sync.Mutex
+	unitID    byte
+	transID   uint16
+	mu        sync.Mutex
 }
 
 // NewTCPProtocol returns a TCP protocol using the given transport and unit ID (0-31).
@@ -42,16 +42,11 @@ func NewTCPProtocol(transport *TCPTransport, unitID byte) *TCPProtocol {
 	return &TCPProtocol{transport: transport, unitID: unitID}
 }
 
-func (p *TCPProtocol) nextTransID() uint16 {
-	p.mu.Lock()
-	id := p.transID
-	p.transID++
-	p.mu.Unlock()
-	return id
-}
-
 func (p *TCPProtocol) requestResponse(pdu []byte) ([]byte, error) {
-	transID := p.nextTransID()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	transID := p.transID
+	p.transID++
 	header := buildMBAPHeader(transID, p.unitID, len(pdu))
 	packet := make([]byte, len(header)+len(pdu))
 	copy(packet, header)
@@ -60,32 +55,19 @@ func (p *TCPProtocol) requestResponse(pdu []byte) ([]byte, error) {
 		return nil, err
 	}
 	buf := make([]byte, 256)
-	n, err := p.transport.ReadResponse(buf)
+	gotID, gotUnit, n, err := p.transport.readPDU(buf)
 	if err != nil {
 		return nil, err
+	}
+	if gotID != transID || gotUnit != p.unitID {
+		return nil, fmt.Errorf("MBAP mismatch: %w", ErrProtocol)
 	}
 	if n < 2 {
 		return nil, fmt.Errorf("short TCP response: %w", ErrProtocol)
 	}
-	// buf contains PDU: funcCode + data
-	fc := buf[0]
-	if fc&0x80 != 0 {
-		if n < 3 {
-			return nil, fmt.Errorf("exception response: %w", ErrProtocol)
-		}
-		code := buf[1]
-		switch code {
-		case 0x01:
-			return nil, fmt.Errorf("exception 0x01: %w", ErrIllegalCommand)
-		case 0x02:
-			return nil, fmt.Errorf("exception 0x02: %w", ErrIllegalAddress)
-		case 0x03:
-			return nil, fmt.Errorf("exception 0x03: %w", ErrIllegalValue)
-		case 0x07:
-			return nil, fmt.Errorf("exception 0x07: %w", ErrDeltaChecksum)
-		default:
-			return nil, fmt.Errorf("exception 0x%02X: %w", code, ErrProtocol)
-		}
+	// buf is the PDU: function code, then data. An exception is two bytes.
+	if buf[0]&0x80 != 0 {
+		return nil, exceptionError(buf[1])
 	}
 	return buf[1:n], nil
 }
@@ -103,24 +85,7 @@ func (p *TCPProtocol) readCoilsOrInputs(fc byte, address, quantity uint16) ([]bo
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount {
-		return nil, fmt.Errorf("response length: %w", ErrProtocol)
-	}
-	bits := data[1 : 1+byteCount]
-	out := make([]bool, 0, quantity)
-	for _, b := range bits {
-		for bit := 0; bit < 8 && len(out) < int(quantity); bit++ {
-			out = append(out, (b>>uint(bit))&1 == 1)
-		}
-		if len(out) >= int(quantity) {
-			break
-		}
-	}
-	return out[:quantity], nil
+	return coilsFromBytes(data, int(quantity))
 }
 
 // ReadCoils implements Protocol.
@@ -149,18 +114,7 @@ func (p *TCPProtocol) ReadHoldingRegisters(address, quantity uint16) ([]uint16, 
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 2 {
-		return nil, fmt.Errorf("short read registers response: %w", ErrProtocol)
-	}
-	byteCount := int(data[0])
-	if len(data) < 1+byteCount || byteCount%2 != 0 {
-		return nil, fmt.Errorf("read registers length: %w", ErrProtocol)
-	}
-	regs := make([]uint16, byteCount/2)
-	for i := range regs {
-		regs[i] = uint16(data[1+i*2])<<8 | uint16(data[1+i*2+1])
-	}
-	return regs, nil
+	return registersFromBytes(data, int(quantity))
 }
 
 // WriteSingleCoil implements Protocol.
